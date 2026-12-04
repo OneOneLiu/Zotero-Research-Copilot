@@ -1,12 +1,14 @@
 import { config } from "../package.json";
 import { createEmptyChatContext, type ChatContext } from "./modules/chatContext";
 import { registerPreferencePane } from "./modules/prefsPane";
-import { registerReaderPane, registerSidebarButton } from "./modules/readerPane";
-import { registerContextMenu } from "./modules/contextMenu";
+import { registerReaderPane, registerSidebarButton, cleanupReaderPanes } from "./modules/readerPane";
+import { registerContextMenu, unregisterContextMenu } from "./modules/contextMenu";
 
 export type ChatMessage = {
   role: "user" | "model" | "system";
   text: string;
+  /** Optional user-highlighted HTML in reader sidebar; kept separate so `text` remains clean Markdown. */
+  formattedHtml?: string;
   at: number;
   meta?: {
     duration?: number;
@@ -57,7 +59,11 @@ class Addon {
       this.onMainWindowLoad(win);
     });
 
-    registerPreferencePane();
+    try {
+      registerPreferencePane();
+    } catch (e) {
+      Zotero.debug(`[${config.addonName}] Preference pane already registered or warning: ${e}`);
+    }
     this.data.paneKey = registerReaderPane(this);
     registerSidebarButton(() => this.data.paneKey);
 
@@ -66,6 +72,28 @@ class Addon {
 
   public onMainWindowLoad(win: Window) {
     registerContextMenu(win, this);
+  }
+
+  public onMainWindowUnload(win: Window) {
+    unregisterContextMenu(win);
+  }
+
+  public onunload() {
+    try {
+      cleanupReaderPanes();
+    } catch {}
+    if (this.data.paneKey) {
+      try {
+        (Zotero.ItemPaneManager as any).unregisterSection?.(this.data.paneKey);
+      } catch {}
+      this.data.paneKey = "";
+    }
+    try {
+      (Zotero.Reader as any)?.unregisterEventListener?.("renderSidebarAnnotationHeader", config.addonID);
+    } catch {}
+    try {
+      Zotero.getMainWindows().forEach((win) => unregisterContextMenu(win));
+    } catch {}
   }
 
   public getSession(key: string): ChatMessage[] {

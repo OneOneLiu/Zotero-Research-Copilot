@@ -16,9 +16,9 @@
         window.PathUtils = window.opener.PathUtils;
       }
 
-      var params = "";
+      var params = "?v=__buildVersion__";
       if (window.arguments && window.arguments[0]) {
-        params = "?data=" + window.arguments[0];
+        params += "&data=" + window.arguments[0];
       }
       var frame = document.getElementById("analysis-frame");
       frame.setAttribute("src", "chrome://ResearchCopilot/content/analysis.html" + params);

@@ -1,8 +1,18 @@
 import { createAbortController, fetchWithAbort } from "../utils/abortPolyfill";
 import MarkdownIt from "markdown-it";
-// @ts-ignore
-import tm from "markdown-it-texmath";
 import katex from "katex";
+import {
+  buildCleanDialogHistoryForApi,
+  cleanToolLeakage,
+  EMPTY_CLEANED_MODEL_PLACEHOLDER,
+  extractEmbeddedToolCalls,
+  normalizeToolArgs,
+  normalizeMathDelimiters,
+  configureMarkdownMath,
+  configureMarkdownForNote,
+  sanitizeMessageForModelHistory,
+  setSafeInnerHTML,
+} from "../utils/markdownSanitizer";
 import { config } from "../../package.json";
 import {
   getBestPdfAttachment as _getBestPdfAttachment,
@@ -10,6 +20,10 @@ import {
   getPdfBase64 as _getPdfBase64,
   escapeHtml,
 } from "../utils/pdfHelpers";
+import {
+  createSmartScrollController,
+  type SmartScrollController,
+} from "../utils/chatScroll";
 import {
   type RagIndex,
   buildRagIndexFromText,
@@ -110,7 +124,7 @@ function getMarkdown() {
       xhtmlOut: true,
     });
     try {
-      md.use(tm, { engine: katex, delimiters: ["dollars", "brackets"], katexOptions: { output: "htmlAndMathml", throwOnError: false } });
+      configureMarkdownMath(md, katex);
     } catch (_e) { /* optional */ }
   }
   return md;
@@ -731,10 +745,10 @@ export async function saveAnalysisNote() {
         turnNum++;
         chatHtml += `<h2>Round ${turnNum}</h2>`;
         chatHtml += `<p><strong>🧑 Question:</strong></p>`;
-        chatHtml += `<blockquote>${renderMd(msg.text)}</blockquote>`;
+        chatHtml += `<blockquote>${renderMdForNote(msg.text)}</blockquote>`;
       } else if (msg.role === "model") {
         chatHtml += `<p><strong>🤖 Answer:</strong></p>`;
-        chatHtml += renderMd(omitPerPaperExtractionsBlockForNote(msg.text));
+        chatHtml += renderMdForNote(omitPerPaperExtractionsBlockForNote(msg.text));
         chatHtml += `<hr/>`;
       } else {
         chatHtml += `<p><em>ℹ️ ${esc(msg.text)}</em></p>`;
@@ -887,38 +901,43 @@ function $(id: string): HTMLElement {
   throw new Error(`Missing required element #${id}`);
 }
 
+const _hostScrollControllers = new WeakMap<HTMLElement, SmartScrollController>();
+
+function getAnalysisScrollController(host?: HTMLElement | null): SmartScrollController | null {
+  let target = host ?? null;
+  if (!target) {
+    try {
+      target = $("chat-messages");
+    } catch {
+      return null;
+    }
+  }
+  let ctrl = _hostScrollControllers.get(target);
+  if (!ctrl) {
+    ctrl = createSmartScrollController(target);
+    _hostScrollControllers.set(target, ctrl);
+  }
+  return ctrl;
+}
+
 /**
  * Zotero PDF reader sidebar uses an XML document; assigning HTML with void tags like `<br>`
  * to innerHTML throws "An invalid or illegal string was specified".
  */
 function setChatInnerHTML(el: HTMLElement, html: string) {
-  if (!html) {
-    el.textContent = "";
-    return;
-  }
+  let chatHost: HTMLElement | null = null;
   try {
-    el.innerHTML = html;
-    return;
-  } catch {
-    /* strict XML */
-  }
-  try {
-    const win = (el.ownerDocument?.defaultView || getGlobalRoot()) as Window | undefined;
-    const Parser = win?.DOMParser;
-    if (Parser) {
-      const parsed = new Parser().parseFromString(html, "text/html");
-      const body = parsed.body;
-      el.textContent = "";
-      const targetDoc = el.ownerDocument;
-      for (const node of Array.from(body.childNodes) as Node[]) {
-        el.appendChild(targetDoc.importNode(node, true));
-      }
+    chatHost = $("chat-messages");
+  } catch { /* ignore */ }
+
+  if (chatHost && chatHost.contains(el)) {
+    const ctrl = getAnalysisScrollController(chatHost);
+    if (ctrl) {
+      ctrl.mutatePreservingScroll(() => setSafeInnerHTML(el, html, getGlobalRoot()));
       return;
     }
-  } catch {
-    /* ignore */
   }
-  el.textContent = html.replace(/<[^>]*>/g, " ");
+  setSafeInnerHTML(el, html, getGlobalRoot());
 }
 
 function getModelBubbleBody(el: HTMLElement): HTMLElement {
@@ -927,9 +946,23 @@ function getModelBubbleBody(el: HTMLElement): HTMLElement {
 }
 
 function setModelBubbleMarkdownSource(el: HTMLElement, md: string) {
-  el.dataset.rcCopyMd = md;
-  const footer = el.querySelector(".rc-copy-md-footer") as HTMLElement | null;
-  if (footer) footer.style.display = md.trim() ? "" : "none";
+  const apply = () => {
+    el.dataset.rcCopyMd = md;
+    const footer = el.querySelector(".rc-copy-md-footer") as HTMLElement | null;
+    if (footer) footer.style.display = md.trim() ? "" : "none";
+  };
+  let chatHost: HTMLElement | null = null;
+  try {
+    chatHost = $("chat-messages");
+  } catch { /* ignore */ }
+  if (chatHost && chatHost.contains(el)) {
+    const ctrl = getAnalysisScrollController(chatHost);
+    if (ctrl) {
+      ctrl.mutatePreservingScroll(apply);
+      return;
+    }
+  }
+  apply();
 }
 
 function resolveStreamPaintTarget(el: HTMLElement): HTMLElement {
@@ -940,12 +973,27 @@ function resolveStreamPaintTarget(el: HTMLElement): HTMLElement {
   return el;
 }
 
-function addMessageBubble(role: "user" | "model" | "system", html: string, markdownForCopy?: string): HTMLElement {
+let currentActiveTurnId: string | null = null;
+let turnIdSeq = 0;
+function nextTurnId(): string {
+  return `turn_${Date.now()}_${++turnIdSeq}`;
+}
+
+function addMessageBubble(
+  role: "user" | "model" | "system",
+  html: string,
+  markdownForCopy?: string,
+  explicitTurnId?: string,
+): HTMLElement {
   const host = $("chat-messages");
   const doc = host.ownerDocument || getRootDocument();
   if (!doc) throw new Error("No DOM document for chat bubbles");
   const el = doc.createElement("div");
   el.className = analysisMessagesHost ? `gemini-chat-bubble ${role}` : `msg ${role}`;
+  const resolvedTurnId = explicitTurnId ?? currentActiveTurnId;
+  if (resolvedTurnId) {
+    el.dataset.turnId = resolvedTurnId;
+  }
 
   if (role === "model") {
     el.dataset.rcCopyMd = markdownForCopy ?? "";
@@ -981,135 +1029,15 @@ function addMessageBubble(role: "user" | "model" | "system", html: string, markd
   } else {
     setChatInnerHTML(el, html);
   }
-  host.appendChild(el);
+  const scrollCtrl = getAnalysisScrollController(host);
+  if (scrollCtrl) {
+    scrollCtrl.mutatePreservingScroll(() => {
+      host.appendChild(el);
+    });
+  } else {
+    host.appendChild(el);
+  }
   return el;
-}
-
-/**
- * Some model outputs use $$...$$ for flowcharts / Chinese explanations (not LaTeX). texmath then
- * treats them as display math and KaTeX breaks. Turn those into a plain text code fence instead.
- */
-function sanitizeMisusedDoubleDollarBlocks(src: string): string {
-  return src.replace(/\$\$([\s\S]*?)\$\$/g, (full, inner) => {
-    const t = inner.trim();
-    if (!t) return full;
-    // Real LaTeX almost always contains \command
-    if (/\\[a-zA-Z]+/.test(t)) return full;
-
-    const lines = t.split(/\r?\n/).filter((line) => line.trim().length > 0);
-    const lineCount = lines.length;
-    const hasArrow = /[↓↑→←⇒⇔┌─┐└┘│╱╲]/.test(t);
-    const cjkCount = (t.match(/[\u4e00-\u9fff]/g) || []).length;
-    const longCjk = cjkCount >= 8 && cjkCount / Math.max(t.length, 1) > 0.12;
-
-    const looksLikeFlowchart =
-      (lineCount >= 2 && (hasArrow || longCjk)) || (hasArrow && cjkCount >= 4);
-
-    if (!looksLikeFlowchart) return full;
-
-    const body = inner.replace(/^\s*\n+|\n+\s*$/g, "");
-    return "\n```text\n" + body + "\n```\n";
-  });
-}
-
-/**
- * CommonMark emphasis: spaces before closing `**` break strong; models often emit `**foo **` next to
- * full-width parens. Also helps CJK-heavy lines without touching fenced code (no **…** inside ```).
- */
-function normalizeMarkdownBoldMarkers(src: string): string {
-  let s = src;
-  // `** “foo”` — space after opening ** breaks the delimiter run in CommonMark.
-  s = s.replace(/\*\*\s+(?=[\u201C\u2018\u201A\u300C"'「『])/g, "**");
-  let prev = "";
-  for (let i = 0; i < 24 && prev !== s; i++) {
-    prev = s;
-    s = s.replace(/\*\*([^*]+?)\s+\*\*/g, "**$1**");
-  }
-  return s;
-}
-
-/** ATX headings need a space after the # run; models often write `###标题` which markdown-it leaves as plain text. */
-function normalizeAtxHeadingSpace(src: string): string {
-  return src.replace(/^(\s{0,3})(#{1,6})([^\s#\r\n])/gm, "$1$2 $3");
-}
-
-/**
- * CommonMark bullet lists require a space/tab after `-`; models often emit `-中文` or fullwidth hyphens (`－`).
- * Without it, markdown-it renders a plain `<p>` and the hyphen stays visible. Also fixes `> -item` in blockquotes.
- */
-function normalizeMarkdownBulletMarkers(src: string): string {
-  return src
-    .replace(/^(\s{0,3}(?:> ?)+)([\u2212\uFF0D\u2010])(?=\S)/gm, "$1- ")
-    .replace(/^(\s{0,3}(?:> ?)+)(-)(?=[^\s\r\n-])/gm, "$1$2 ")
-    .replace(/^(\s{0,3})[\u2212\uFF0D\u2010](?=\S)/gm, "$1- ")
-    .replace(/^(\s{0,3})(-)(?=[^\s\r\n-])/gm, "$1$2 ");
-}
-
-/**
- * markdown-it-texmath inline `$...$` regex requires no leading/trailing whitespace next to the `$` delimiters.
- * Otherwise the parser leaves raw `$` in the paragraph (KaTeX never runs). We fix common model mistakes:
- * - `$ \\pi` → `$\pi` (space after opening `$`)
- * - `\\mathcal{A} $` → `\\mathcal{A}$` (space before closing `$`), but not `+ $` (next formula on same line).
- */
-function normalizeInlineMathWhitespace(src: string): string {
-  return src
-    .replace(/\$(?!\$)\s+(?=[^\s$])/g, "$")
-    .replace(/(?<=[}\])])\s+\$/g, "$")
-    .replace(/(\\[a-zA-Z]+(?:\{[^}]*\})*)\s+\$/g, "$1$");
-}
-
-/**
- * AI models often break code fence syntax:
- * 1. Closing ``` immediately followed by text: ```关键区别 → needs newline
- * 2. Text immediately before ``` on same line: 文字``` → needs newline
- * CommonMark requires fences on their own line (up to 3 spaces indent).
- */
-function normalizeCodeFences(src: string): string {
-  // Fix closing fences followed by non-language-tag text on the same line
-  // e.g. "```关键区别" → "```\n关键区别"
-  // Don't break opening fences: ```python, ```js, ```text, etc.
-  src = src.replace(/^(`{3,})(?=[^\s\n`a-zA-Z0-9\-_])/gm, '$1\n');
-
-  // Fix text immediately before ``` at line boundaries
-  // e.g. "结束```" → "结束\n```"
-  // Only when preceded by non-whitespace and the ``` is at least 3 backticks
-  src = src.replace(/([^\n\s`])(`{3,})\s*$/gm, '$1\n$2');
-
-  return src;
-}
-
-function normalizeMathDelimiters(src: string): string {
-  src = normalizeCodeFences(src);
-  src = normalizeMarkdownBoldMarkers(src);
-  src = normalizeAtxHeadingSpace(src);
-  src = normalizeMarkdownBulletMarkers(src);
-  src = normalizeInlineMathWhitespace(src);
-  // Fullwidth grave (some fonts / paste sources look like a backtick but won’t match `).
-  src = src.replace(/\uFF40/g, "`");
-  // Models often wrap `$...$` or `$$...$$` in backticks; Markdown then renders <code>, not KaTeX.
-  let prev = "";
-  for (let i = 0; i < 8 && prev !== src; i++) {
-    prev = src;
-    // Allow stray spaces next to backticks (some models insert spaces before/after `$`).
-    src = src.replace(/`\s*(\$\$[\s\S]*?\$\$)\s*`/g, "$1");
-    src = src.replace(/`\s*(\$[^`]*\$)\s*`/g, "$1");
-  }
-  // `$\theta` or `$\phi` — model often omits the closing `$` before the closing backtick; Markdown
-  // then treats it as <code>, not math. Only fix when no whitespace inside (avoid `$ not code`).
-  src = src.replace(/`\s*(\$[^`]+?)\s*`/g, (full, inner) => {
-    const t = inner.trim();
-    if (!t.startsWith("$") || t === "$") return full;
-    if (t.endsWith("$")) return t;
-    if (/\s/.test(t.slice(1))) return full;
-    return `${t}$`;
-  });
-  src = sanitizeMisusedDoubleDollarBlocks(src);
-  // Only fenced blocks explicitly tagged latex/math/tex become display math. A plain ``` fence must
-  // NOT match — `(?:latex|math|tex)?` would match anonymous fences and wrongly wrap body in $$.
-  src = src.replace(/```(latex|math|tex)\s*\n([\s\S]*?)```/gi, (_m, _lang, body) => `$$${body.trim()}$$`);
-  src = src.replace(/\\\[([\s\S]*?)\\\]/g, (_m, p1) => `$$${p1}$$`);
-  src = src.replace(/\\\((.+?)\\\)/g, (_m, p1) => `$${p1}$`);
-  return src;
 }
 
 /** Same normalization as rendering — use when exporting Markdown so pasted text matches on-screen math/code behavior. */
@@ -1144,24 +1072,26 @@ const STREAMING_MD_UI_MS = 160;
  */
 async function pumpStreamToMarkdownElement(streamTarget: HTMLElement, stream: AsyncIterable<string>): Promise<string> {
   const streamEl = resolveStreamPaintTarget(streamTarget);
-  let text = "";
+  let rawText = "";
   let lastPaint = 0;
   try {
     for await (const chunk of stream) {
-      text += chunk;
+      rawText += chunk;
       const now = Date.now();
       if (now - lastPaint >= STREAMING_MD_UI_MS) {
         lastPaint = now;
-        setChatInnerHTML(streamEl, renderMd(text));
+        setChatInnerHTML(streamEl, renderMd(cleanToolLeakage(rawText, false)));
       }
     }
   } finally {
-    setChatInnerHTML(streamEl, renderMd(text));
+    const cleaned = cleanToolLeakage(rawText, true);
+    setChatInnerHTML(streamEl, renderMd(cleaned));
+    rawText = cleaned;
   }
   if (streamTarget !== streamEl) {
-    setModelBubbleMarkdownSource(streamTarget, text);
+    setModelBubbleMarkdownSource(streamTarget, rawText);
   }
-  return text;
+  return rawText;
 }
 
 let mdForNote: any = null;
@@ -1174,7 +1104,9 @@ function getMarkdownForNote() {
       breaks: true,
       xhtmlOut: true,
     });
-    // Deliberately omitted mdForNote.use(tm, ...) so that notes retain raw $$ LaTeX for native plain reading and Zotero plugin parsing.
+    try {
+      configureMarkdownForNote(mdForNote);
+    } catch (_e) { /* optional */ }
   }
   return mdForNote;
 }
@@ -1285,10 +1217,8 @@ export async function runInitialAnalysis(
     // On rerun, include previous chat history as context
     const quContents: { role: "user" | "model"; parts: { text: string }[] }[] = [];
     if (isRerun && C.chatHistory.length > 0) {
-      for (const msg of C.chatHistory) {
-        if (msg.role === "user" || msg.role === "model") {
-          quContents.push({ role: msg.role, parts: [{ text: msg.text }] });
-        }
+      for (const msg of buildCleanDialogHistoryForApi(C.chatHistory, false)) {
+        quContents.push({ role: msg.role, parts: [{ text: msg.text }] });
       }
     }
     quContents.push({ role: "user" as const, parts: [{ text: quPrompt + "\n\n" + MATH_FORMAT_INSTRUCTION }] });
@@ -1410,7 +1340,8 @@ export async function runInitialAnalysis(
 
   C.analysisDoc = extractions.join("\n\n---\n\n");
 
-  C.chatHistory.push({ role: "user", text: userPrompt });
+  const activeTid = currentActiveTurnId || undefined;
+  C.chatHistory.push({ role: "user", text: userPrompt, turnId: activeTid });
   await saveAnalysisNote();
 
   // === Phase 4: Synthesis (with question understanding context) ===
@@ -1424,10 +1355,8 @@ export async function runInitialAnalysis(
 
   const synthContents: { role: "user" | "model"; parts: { text: string }[] }[] = [];
   if (isRerun && C.chatHistory.length > 0) {
-    for (const msg of C.chatHistory) {
-      if (msg.role === "user" || msg.role === "model") {
-        synthContents.push({ role: msg.role, parts: [{ text: msg.text }] });
-      }
+    for (const msg of buildCleanDialogHistoryForApi(C.chatHistory, false)) {
+      synthContents.push({ role: msg.role, parts: [{ text: msg.text }] });
     }
   }
   synthContents.push({ role: "user" as const, parts: [{ text: synthPrompt + "\n\n" + MATH_FORMAT_INSTRUCTION }] });
@@ -1439,14 +1368,22 @@ export async function runInitialAnalysis(
   const bubbleDoc = modelBubble.ownerDocument || getRootDocument();
   if (!bubbleDoc) throw new Error("No document for synthesis bubble");
   const synthBodyEl = getModelBubbleBody(modelBubble);
-  synthBodyEl.textContent = "";
+  const scrollCtrl = getAnalysisScrollController();
   const prefixEl = bubbleDoc.createElement("div");
   prefixEl.className = "rc-synth-prefix";
   setChatInnerHTML(prefixEl, renderMd(staticPrefixMd));
   const streamEl = bubbleDoc.createElement("div");
   streamEl.className = "rc-synth-stream";
-  synthBodyEl.appendChild(prefixEl);
-  synthBodyEl.appendChild(streamEl);
+  const mountSynthNodes = () => {
+    synthBodyEl.textContent = "";
+    synthBodyEl.appendChild(prefixEl);
+    synthBodyEl.appendChild(streamEl);
+  };
+  if (scrollCtrl) {
+    scrollCtrl.mutatePreservingScroll(mountSynthNodes);
+  } else {
+    mountSynthNodes();
+  }
 
   let synthBody = "";
   let lastSynthPaint = 0;
@@ -1456,18 +1393,19 @@ export async function runInitialAnalysis(
       const now = Date.now();
       if (now - lastSynthPaint >= STREAMING_MD_UI_MS) {
         lastSynthPaint = now;
-        setChatInnerHTML(streamEl, renderMd(synthBody));
+        setChatInnerHTML(streamEl, renderMd(cleanToolLeakage(synthBody, false)));
       }
     }
   } catch (synthErr: any) {
     if (synthErr?.name === "AbortError") throw synthErr;
     synthBody += `\n\n---\n\n⚠️ Synthesis interrupted: ${synthErr?.message || synthErr}\n\nThe per-paper extractions above are still available. You can ask a follow-up question to retry the synthesis.`;
   }
+  synthBody = cleanToolLeakage(synthBody, true);
   setChatInnerHTML(streamEl, renderMd(synthBody));
 
   const fullMd = staticPrefixMd + synthBody;
   setModelBubbleMarkdownSource(modelBubble, fullMd);
-  C.chatHistory.push({ role: "model", text: fullMd });
+  C.chatHistory.push({ role: "model", text: fullMd, turnId: activeTid });
 
   await saveAnalysisNote();
 }
@@ -1649,7 +1587,8 @@ async function resolveCollection(args: Record<string, any>): Promise<any> {
   return null;
 }
 
-async function executeTool(name: string, args: Record<string, any>, settings: ReturnType<typeof getFullAnalysisSettings>): Promise<string> {
+async function executeTool(name: string, rawArgs: Record<string, any>, settings: ReturnType<typeof getFullAnalysisSettings>): Promise<string> {
+  const args = normalizeToolArgs(rawArgs || {});
   const idx = typeof args.paper_index === "number" ? args.paper_index - 1 : -1;
 
   switch (name) {
@@ -2238,7 +2177,11 @@ function buildPayloadWithTools(
   return payload;
 }
 
-function parseToolResponse(s: ReturnType<typeof getFullAnalysisSettings>, json: any): { type: "text"; text: string } | { type: "tool_calls"; toolCalls: ToolCall[] } {
+function parseToolResponse(
+  s: ReturnType<typeof getFullAnalysisSettings>,
+  json: any,
+  validToolNames?: Set<string>,
+): { type: "text"; text: string } | { type: "tool_calls"; toolCalls: ToolCall[] } {
   if (s.provider === "gemini") {
     const candidates = json?.candidates || json?.[0]?.candidates;
     const parts = candidates?.[0]?.content?.parts || [];
@@ -2248,7 +2191,7 @@ function parseToolResponse(s: ReturnType<typeof getFullAnalysisSettings>, json: 
         type: "tool_calls",
         toolCalls: fCalls.map((p: any, i: number) => ({
           name: p.functionCall.name,
-          args: p.functionCall.args || {},
+          args: normalizeToolArgs(p.functionCall.args || {}),
           id: `gc_${Date.now()}_${i}`,
         })),
       };
@@ -2259,6 +2202,8 @@ function parseToolResponse(s: ReturnType<typeof getFullAnalysisSettings>, json: 
     } else {
       text = parts.filter((p: any) => p.text).map((p: any) => p.text).join("");
     }
+    const embedded = extractEmbeddedToolCalls(text, validToolNames);
+    if (embedded.length > 0) return { type: "tool_calls", toolCalls: embedded };
     return { type: "text", text };
   }
 
@@ -2268,12 +2213,15 @@ function parseToolResponse(s: ReturnType<typeof getFullAnalysisSettings>, json: 
       type: "tool_calls",
       toolCalls: msg.tool_calls.map((tc: any) => ({
         name: tc.function.name,
-        args: JSON.parse(tc.function.arguments || "{}"),
+        args: normalizeToolArgs(JSON.parse(tc.function.arguments || "{}")),
         id: tc.id || `oc_${Date.now()}`,
       })),
     };
   }
-  return { type: "text", text: msg?.content || "" };
+  const contentText = msg?.content || "";
+  const embedded = extractEmbeddedToolCalls(contentText, validToolNames);
+  if (embedded.length > 0) return { type: "tool_calls", toolCalls: embedded };
+  return { type: "text", text: contentText };
 }
 
 async function runToolCallLoop(
@@ -2288,13 +2236,14 @@ async function runToolCallLoop(
 ): Promise<{ text: string; hitLimit: boolean }> {
   const rounds: { calls: ToolCall[]; results: string[] }[] = [];
   const maxRounds = settings.maxToolRounds;
+  const validToolNames = new Set(tools.map(t => t.name));
 
   for (let r = 0; r <= maxRounds; r++) {
     if (userSignal?.aborted) throw makeAbortError();
     const payload = buildPayloadWithTools(settings, chatMsgs, userParts, rounds, tools);
 
     // Use streaming to enable progressive text rendering for the final response
-    const streamResult = await streamingToolRound(settings, payload, userSignal, onTextChunk);
+    const streamResult = await streamingToolRound(settings, payload, userSignal, onTextChunk, validToolNames);
 
     if (streamResult.type === "text") {
       return { text: cleanToolLeakage(streamResult.text), hitLimit: r >= maxRounds };
@@ -2317,15 +2266,14 @@ async function runToolCallLoop(
 
 /**
  * Execute a single round of the tool call loop using streaming.
- * Detects whether the AI returns text or tool calls from the first chunk.
- * For text: yields chunks via callback for immediate UI rendering.
- * For tool calls: accumulates silently and returns structured data.
+ * Detects whether the AI returns text or tool calls (including DSML/XML tool calls leaked in `content`).
  */
 async function streamingToolRound(
   settings: ReturnType<typeof getFullAnalysisSettings>,
   payload: any,
   userSignal?: AbortSignal,
   onTextChunk?: (chunk: string) => void,
+  validToolNames?: Set<string>,
 ): Promise<
   | { type: "text"; text: string }
   | { type: "tool_calls"; toolCalls: ToolCall[] }
@@ -2446,26 +2394,24 @@ async function streamingToolRound(
   if (isToolCall) {
     let toolCalls: ToolCall[];
     if (settings.provider === "gemini") {
-      toolCalls = geminiToolCalls;
+      toolCalls = geminiToolCalls.map(tc => ({ ...tc, args: normalizeToolArgs(tc.args || {}) }));
     } else {
       toolCalls = Object.values(accumulatedToolCalls).map(tc => ({
         name: tc.name,
-        args: (() => { try { return JSON.parse(tc.args || "{}"); } catch { return {}; } })(),
+        args: normalizeToolArgs((() => { try { return JSON.parse(tc.args || "{}"); } catch { return {}; } })()),
         id: tc.id || `oc_${Date.now()}`,
       }));
     }
     return { type: "tool_calls", toolCalls };
   }
 
-  return { type: "text", text: fullText };
-}
+  // Fallback: models like DeepSeek R1/Reasoner/V4 or OpenAI proxies sometimes emit raw DSML/XML tool calls in `content`
+  const embeddedCalls = extractEmbeddedToolCalls(fullText, validToolNames);
+  if (embeddedCalls.length > 0) {
+    return { type: "tool_calls", toolCalls: embeddedCalls };
+  }
 
-function cleanToolLeakage(text: string): string {
-  return text
-    .replace(/<\s*\|?\s*(?:DSML|tool_call|function_call)[^>]*>[\s\S]*?<\s*\/\s*\|?\s*(?:DSML|tool_call|function_call)[^>]*>/gi, "")
-    .replace(/```(?:xml|json)?\s*<\s*(?:function_call|tool_call|invoke)[\s\S]*?```/gi, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  return { type: "text", text: fullText };
 }
 
 // ---------- Follow-up message ----------
@@ -2539,9 +2485,7 @@ export async function handleFollowUp(
     userParts.unshift({ text: buildToolContextPrompt(tools, settings) });
   }
 
-  const dialogForApi: DialogMessage[] = C.chatHistory
-    .filter(m => m.role === "user" || m.role === "model")
-    .map(m => ({ role: m.role as "user" | "model", text: m.text }));
+  const dialogForApi: DialogMessage[] = buildCleanDialogHistoryForApi(C.chatHistory, false);
   const chatMsgs = await compactHistoryForAnalysisFollowUp(dialogForApi, settings, userParts, signal);
 
   // ── Debug: show compaction status in chat ──
@@ -2581,8 +2525,9 @@ export async function handleFollowUp(
     contents.push({ role: "user", parts: userParts });
     const modelBubble = addMessageBubble("model", "");
     const accum = await pumpStreamToMarkdownElement(modelBubble, callAIStream(settings, contents, undefined, signal));
-    C.chatHistory.push({ role: "user", text: userPrompt });
-    C.chatHistory.push({ role: "model", text: accum });
+    const tid = currentActiveTurnId || undefined;
+    C.chatHistory.push({ role: "user", text: userPrompt, turnId: tid });
+    C.chatHistory.push({ role: "model", text: accum, turnId: tid });
     await saveAnalysisNote();
     return;
   }
@@ -2611,11 +2556,23 @@ export async function handleFollowUp(
   let lastStreamPaint = 0;
 
   let finalText: string;
+  const removeBubbleSafely = (b: HTMLElement) => {
+    const ctrl = getAnalysisScrollController();
+    if (ctrl) ctrl.mutatePreservingScroll(() => b.remove());
+    else b.remove();
+  };
   let hitLimit = false;
   try {
     const result = await runToolCallLoop(
       settings, chatMsgs, userParts, tools,
       (tc) => {
+        if (streamedText) {
+          streamedText = "";
+          setChatInnerHTML(
+            streamEl,
+            `<div class="rc-loading-dots"><div class="rc-loading-dot"></div><div class="rc-loading-dot"></div><div class="rc-loading-dot"></div></div>`,
+          );
+        }
         toolCount++;
         const pidx = tc.args.paper_index as number | undefined;
         const pTitle = pidx ? C.papers[pidx - 1]?.title || `Paper ${pidx}` : "";
@@ -2664,13 +2621,16 @@ export async function handleFollowUp(
         renderToolBubble();
       },
       signal,
-      // onTextChunk: stream final response progressively into model bubble
+      // onTextChunk: stream final response progressively into model bubble (cleaning any partial DSML tags)
       (chunk) => {
         streamedText += chunk;
         const now = Date.now();
         if (now - lastStreamPaint >= STREAMING_MD_UI_MS) {
           lastStreamPaint = now;
-          setChatInnerHTML(streamEl, renderMd(streamedText));
+          const visible = cleanToolLeakage(streamedText, false);
+          if (visible.trim()) {
+            setChatInnerHTML(streamEl, renderMd(visible));
+          }
         }
       },
     );
@@ -2678,17 +2638,17 @@ export async function handleFollowUp(
     hitLimit = result.hitLimit;
   } catch (e: any) {
     if (e?.name === "AbortError") {
-      toolBubble.remove();
-      if (!streamedText) modelBubble.remove();
+      removeBubbleSafely(toolBubble);
+      if (!streamedText) removeBubbleSafely(modelBubble);
       throw e;
     }
     if (toolCount > 0) {
       currentToolHtml = `<span style="color:#ea4335;">❌ Error: ${esc(e?.message || String(e))}</span>`;
       renderToolBubble();
     } else {
-      toolBubble.remove();
+      removeBubbleSafely(toolBubble);
     }
-    if (!streamedText) modelBubble.remove();
+    if (!streamedText) removeBubbleSafely(modelBubble);
     throw e;
   }
 
@@ -2700,15 +2660,16 @@ export async function handleFollowUp(
     currentToolHtml = summaryText;
     renderToolBubble();
   } else {
-    toolBubble.remove();
+    removeBubbleSafely(toolBubble);
   }
 
   // Final render with complete text
   setChatInnerHTML(streamEl, renderMd(finalText));
   setModelBubbleMarkdownSource(modelBubble, finalText);
 
-  C.chatHistory.push({ role: "user", text: userPrompt });
-  C.chatHistory.push({ role: "model", text: finalText });
+  const tid = currentActiveTurnId || undefined;
+  C.chatHistory.push({ role: "user", text: userPrompt, turnId: tid });
+  C.chatHistory.push({ role: "model", text: finalText, turnId: tid });
 
   await saveAnalysisNote();
 }
@@ -2819,7 +2780,7 @@ async function runSendPipeline(text: string): Promise<void> {
     btn.classList.remove("btn-send-stop");
     btn.disabled = false;
     btn.textContent = "Send";
-    input.focus();
+    input.focus({ preventScroll: true });
     await drainQueueIfNeeded();
   }
 }
@@ -2844,6 +2805,7 @@ async function handleSendNormal() {
 
   input.value = "";
   input.style.height = "auto";
+  getAnalysisScrollController()?.pinToBottom();
 
   await runSendPipeline(text);
 }
@@ -2879,28 +2841,35 @@ export async function processAnalysisUserMessage(userText: string, signal?: Abor
     return;
   }
 
-  addMessageBubble("user", esc(userText));
+  const turnId = nextTurnId();
+  currentActiveTurnId = turnId;
+  try {
+    const userBubble = addMessageBubble("user", esc(userText), undefined, turnId);
+    userBubble.dataset.rcUserPrompt = userText;
 
-  // Check rerun flag (set by toggle in the UI)
-  if (rerunRequested) {
-    rerunRequested = false;
-    // Auto-uncheck the toggle visually
-    const rerunToggle = getRootDocument()?.getElementById("rerun-analysis-toggle") as HTMLInputElement | null;
-    if (rerunToggle) rerunToggle.checked = false;
-    const hint = getRootDocument()?.getElementById("rerun-hint-banner");
-    if (hint) hint.classList.remove("visible");
+    // Check rerun flag (set by toggle in the UI)
+    if (rerunRequested) {
+      rerunRequested = false;
+      // Auto-uncheck the toggle visually
+      const rerunToggle = getRootDocument()?.getElementById("rerun-analysis-toggle") as HTMLInputElement | null;
+      if (rerunToggle) rerunToggle.checked = false;
+      const hint = getRootDocument()?.getElementById("rerun-hint-banner");
+      if (hint) hint.classList.remove("visible");
 
-    if (C.papers.length > 0) {
-      addMessageBubble("system", "🔄 Re-running full 4-step analysis pipeline with current papers...");
-      await runInitialAnalysis(userText, settings, true, signal);
+      if (C.papers.length > 0) {
+        addMessageBubble("system", "🔄 Re-running full 4-step analysis pipeline with current papers...");
+        await runInitialAnalysis(userText, settings, true, signal);
+      } else {
+        addMessageBubble("system", "⚠️ No papers loaded. Cannot run full analysis pipeline.");
+        await handleFollowUp(userText, settings, signal);
+      }
+    } else if (C.chatHistory.length === 0 && !C.standaloneMode && C.papers.length > 0) {
+      await runInitialAnalysis(userText, settings, false, signal);
     } else {
-      addMessageBubble("system", "⚠️ No papers loaded. Cannot run full analysis pipeline.");
       await handleFollowUp(userText, settings, signal);
     }
-  } else if (C.chatHistory.length === 0 && !C.standaloneMode && C.papers.length > 0) {
-    await runInitialAnalysis(userText, settings, false, signal);
-  } else {
-    await handleFollowUp(userText, settings, signal);
+  } finally {
+    currentActiveTurnId = null;
   }
 }
 
@@ -3069,31 +3038,75 @@ async function restoreSession(session: SessionData) {
   renderMessageQueue();
   analysisAbortController?.abort();
   C.papers = session.papers || [];
-  C.chatHistory = session.chatHistory || [];
-  C.questionUnderstandingDoc = session.questionUnderstandingDoc || "";
-  C.analysisDoc = session.analysisDoc || "";
   C.standaloneMode = session.standaloneMode || false;
   C.standaloneCollectionInfo = session.standaloneCollectionInfo || {};
   C.sessionCreatedAt = session.createdAt || "";
+  C.compactionCache = undefined;
+
+  let wasHealed = false;
+  const rawQu = session.questionUnderstandingDoc || "";
+  const cleanQu = sanitizeMessageForModelHistory(rawQu);
+  if (cleanQu !== rawQu) wasHealed = true;
+  C.questionUnderstandingDoc = cleanQu;
+
+  const rawAd = session.analysisDoc || "";
+  const cleanAd = sanitizeMessageForModelHistory(rawAd);
+  if (cleanAd !== rawAd) wasHealed = true;
+  C.analysisDoc = cleanAd;
+
+  let activeTurnId: string | undefined;
+  const healedHistory: ChatMsg[] = [];
+  for (const orig of (session.chatHistory || [])) {
+    const rawText = orig.text || "";
+    let cleanedText =
+      rawText === EMPTY_CLEANED_MODEL_PLACEHOLDER
+        ? EMPTY_CLEANED_MODEL_PLACEHOLDER
+        : sanitizeMessageForModelHistory(rawText);
+    if (orig.role === "model" && rawText.trim() && !cleanedText.trim()) {
+      cleanedText = EMPTY_CLEANED_MODEL_PLACEHOLDER;
+      wasHealed = true;
+    } else if (cleanedText !== rawText) {
+      wasHealed = true;
+    }
+    if (orig.role === "user") {
+      activeTurnId = orig.turnId || nextTurnId();
+    } else if (!activeTurnId) {
+      activeTurnId = orig.turnId || nextTurnId();
+    }
+    healedHistory.push({
+      role: orig.role,
+      text: cleanedText,
+      turnId: orig.turnId || activeTurnId,
+    });
+  }
+  C.chatHistory = healedHistory;
 
   renderPaperList();
 
   const chatEl = $("chat-messages");
   chatEl.innerHTML = "";
+  getAnalysisScrollController(chatEl)?.pinToBottom();
 
+  const healBadge = wasHealed ? " · 🧹 已自动清理历史污染源码" : "";
   addMessageBubble("system",
     `📂 Restored session from <strong>${esc(session.createdAt)}</strong> · ` +
-    `${C.papers.length} paper(s) · ${C.chatHistory.filter(m => m.role === "user").length} question(s)`
+    `${C.papers.length} paper(s) · ${C.chatHistory.filter(m => m.role === "user").length} question(s)${healBadge}`
   );
 
   for (const msg of C.chatHistory) {
     if (msg.role === "user") {
-      addMessageBubble("user", esc(msg.text));
+      const b = addMessageBubble("user", esc(msg.text), undefined, msg.turnId);
+      b.dataset.rcUserPrompt = msg.text;
     } else if (msg.role === "model") {
-      addMessageBubble("model", renderMd(msg.text), msg.text);
+      const copyMd = msg.text === EMPTY_CLEANED_MODEL_PLACEHOLDER ? "" : msg.text;
+      addMessageBubble("model", renderMd(msg.text), copyMd, msg.turnId);
     } else {
-      addMessageBubble("system", esc(msg.text));
+      addMessageBubble("system", esc(msg.text), undefined, msg.turnId);
     }
+  }
+
+  if (wasHealed) {
+    void saveAnalysisNote();
   }
 
   for (const p of C.papers) {
@@ -3320,26 +3333,148 @@ function showPaperContextMenu(doc: Document, ev: MouseEvent, itemId: number) {
   addItem("Copy Zotero app link", url);
   addItem("Copy library key (LIB_KEY)", hash);
 
+  positionAndBindContextMenu(doc, wrap, ev);
+}
+
+function positionAndBindContextMenu(doc: Document, wrap: HTMLElement, ev: MouseEvent) {
+  doc.body.appendChild(wrap);
   const vw = doc.defaultView?.innerWidth || 600;
   const vh = doc.defaultView?.innerHeight || 400;
-  wrap.style.left = `${Math.max(8, Math.min(ev.clientX, vw - 236))}px`;
-  wrap.style.top = `${Math.max(8, Math.min(ev.clientY, vh - 100))}px`;
-  doc.body.appendChild(wrap);
+  const rect = wrap.getBoundingClientRect();
+  const menuW = rect.width || 228;
+  const menuH = rect.height || 120;
+  wrap.style.left = `${Math.max(8, Math.min(ev.clientX, vw - menuW - 8))}px`;
+  wrap.style.top = `${Math.max(8, Math.min(ev.clientY, vh - menuH - 8))}px`;
 
+  const chatHost = doc.getElementById("chat-messages");
   const onDoc = (e: MouseEvent) => {
     if (paperContextMenuEl && !paperContextMenuEl.contains(e.target as Node)) {
       removePaperContextMenu();
     }
   };
+  const onScroll = () => removePaperContextMenu();
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") removePaperContextMenu();
   };
   setTimeout(() => doc.addEventListener("click", onDoc, true), 0);
   doc.addEventListener("keydown", onKey, true);
+  chatHost?.addEventListener("scroll", onScroll, { passive: true });
   paperContextMenuCleanup = () => {
     doc.removeEventListener("click", onDoc, true);
     doc.removeEventListener("keydown", onKey, true);
+    chatHost?.removeEventListener("scroll", onScroll);
   };
+}
+
+function escapeAttrValueForSelector(val: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(val);
+  }
+  return val.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function getTurnUserQuestion(host: HTMLElement, turnId: string): string {
+  const fromHistory = C.chatHistory.find(m => m.turnId === turnId && m.role === "user")?.text;
+  if (fromHistory) return fromHistory;
+  const userEl = host.querySelector(`[data-turn-id="${escapeAttrValueForSelector(turnId)}"][data-rc-user-prompt]`) as HTMLElement | null;
+  return userEl?.dataset.rcUserPrompt || "";
+}
+
+async function deleteAnalysisTurn(turnId: string): Promise<void> {
+  const host = $("chat-messages");
+  C.chatHistory = C.chatHistory.filter(m => m.turnId !== turnId);
+  const nodes = Array.from(host.querySelectorAll(`[data-turn-id="${escapeAttrValueForSelector(turnId)}"]`)) as HTMLElement[];
+  for (const n of nodes) n.remove();
+
+  // If all conversation rounds were removed in multi-paper mode, clear stale round-1 extraction docs so the next prompt starts cleanly
+  if (C.chatHistory.length === 0 && !C.standaloneMode) {
+    C.questionUnderstandingDoc = "";
+    C.analysisDoc = "";
+  }
+  C.compactionCache = undefined;
+
+  if (C.savedNoteId || C.chatHistory.length > 0) {
+    await saveAnalysisNote();
+  }
+}
+
+function showChatBubbleContextMenu(doc: Document, ev: MouseEvent, bubble: HTMLElement, turnId: string) {
+  ev.preventDefault();
+  removePaperContextMenu();
+
+  const host = $("chat-messages");
+  const isStreamingThisTurn = busy && turnId === currentActiveTurnId;
+  const selText = doc.getSelection()?.toString() || "";
+  const modelMd = bubble.dataset.rcCopyMd || "";
+  const hasModelMd = Boolean(modelMd.trim() && modelMd !== EMPTY_CLEANED_MODEL_PLACEHOLDER);
+  const userQuestion = getTurnUserQuestion(host, turnId);
+
+  const wrap = doc.createElement("div");
+  wrap.className = "paper-context-menu";
+  paperContextMenuEl = wrap;
+
+  let hasCopySection = false;
+  const appendAction = (label: string, onClick: () => void, opts?: { danger?: boolean; disabled?: boolean }) => {
+    const b = doc.createElement("button");
+    b.type = "button";
+    b.className = `paper-context-menu-item${opts?.danger ? " danger" : ""}`;
+    b.textContent = label;
+    if (opts?.disabled) b.disabled = true;
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (b.disabled) return;
+      removePaperContextMenu();
+      onClick();
+    });
+    wrap.appendChild(b);
+  };
+
+  if (selText.trim()) {
+    hasCopySection = true;
+    appendAction("📋 复制选中文本", () => {
+      copyTextToClipboard(selText);
+    });
+  }
+
+  if (hasModelMd) {
+    hasCopySection = true;
+    appendAction("📄 复制本条 Markdown", () => {
+      void copyMarkdownToClipboard(modelMd).catch(() => {});
+    });
+  }
+
+  if (hasCopySection) {
+    const sep = doc.createElement("div");
+    sep.className = "paper-context-menu-sep";
+    wrap.appendChild(sep);
+  }
+
+  if (userQuestion.trim()) {
+    appendAction(
+      isStreamingThisTurn ? "✏️ 撤回本轮并编辑重问 (请先 Stop)" : "✏️ 撤回本轮并编辑重问",
+      () => {
+        void deleteAnalysisTurn(turnId).then(() => {
+          const input = $("chat-input") as HTMLTextAreaElement;
+          input.value = userQuestion;
+          input.style.height = "auto";
+          input.style.height = input.scrollHeight + "px";
+          input.focus();
+          input.selectionStart = input.selectionEnd = input.value.length;
+        });
+      },
+      { disabled: isStreamingThisTurn },
+    );
+  }
+
+  appendAction(
+    isStreamingThisTurn ? "🗑️ 删除本轮对话 (请先 Stop)" : "🗑️ 删除本轮对话",
+    () => {
+      void deleteAnalysisTurn(turnId);
+    },
+    { danger: true, disabled: isStreamingThisTurn },
+  );
+
+  positionAndBindContextMenu(doc, wrap, ev);
 }
 
 function renderPaperList() {
@@ -3391,7 +3526,17 @@ async function init() {
   const input = $("chat-input") as HTMLTextAreaElement;
   const btn = $("btn-send") as HTMLButtonElement;
   
-  initMathCopyListener($("chat-messages"));
+  const chatMessagesEl = $("chat-messages");
+  getAnalysisScrollController(chatMessagesEl);
+  initMathCopyListener(chatMessagesEl);
+  chatMessagesEl.addEventListener("contextmenu", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    const bubble = target?.closest("[data-turn-id]") as HTMLElement | null;
+    const turnId = bubble?.dataset.turnId;
+    const doc = chatMessagesEl.ownerDocument || getRootDocument();
+    if (!bubble || !turnId || !doc) return;
+    showChatBubbleContextMenu(doc, ev as MouseEvent, bubble, turnId);
+  });
 
   btn.addEventListener("click", handleSendButtonClick);
   input.addEventListener("keydown", (e) => {

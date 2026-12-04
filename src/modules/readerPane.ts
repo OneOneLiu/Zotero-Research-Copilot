@@ -1,10 +1,19 @@
 import { createAbortController, fetchWithAbort } from "../utils/abortPolyfill";
 import MarkdownIt from "markdown-it";
-// @ts-ignore
-import tm from "markdown-it-texmath";
 import katex from "katex";
 import hljs from "highlight.js";
-import { config } from "../../package.json";
+import {
+  buildCleanDialogHistoryForApi,
+  cleanToolLeakage,
+  configureMarkdownMath,
+  configureMarkdownForNote,
+   decodeBasicHtmlEntities,
+  EMPTY_CLEANED_MODEL_PLACEHOLDER,
+  sanitizeMessageForModelHistory,
+  setSafeInnerHTML,
+  unwrapKatexHtml,
+} from "../utils/markdownSanitizer";
+import { config, version as pkgVersion } from "../../package.json";
 import Addon, { ChatMessage } from "../addon";
 import { getSettings } from "./settings";
 import { buildSidebarToolContextPrompt } from "./sidebarToolPrompt";
@@ -52,6 +61,11 @@ import {
   getFileData,
   arrayBufferToBase64,
 } from "../utils/pdfHelpers";
+import {
+  createSmartScrollController,
+  type SmartScrollController,
+  type SmartScrollState,
+} from "../utils/chatScroll";
 
 Zotero.debug("[ResearchCopilot] Loading readerPane module...");
 
@@ -69,10 +83,25 @@ let mermaidLib: any = null;
  * This map always holds the **latest** closures for each session key so that the
  * streaming loop can pick them up after a re-render.
  */
+const _sidebarScrollStates = new Map<string, SmartScrollState>();
+
 const _livePane = new Map<string, {
+  body: HTMLElement;
   renderMessages: (forceScroll?: boolean) => void;
+  updateStreamingBubble: () => void;
+  finalizeStreamingTurn: (fromIdx: number) => void;
   setBusy: (busy: boolean) => void;
+  scrollCtrl: SmartScrollController;
 }>();
+
+export function cleanupReaderPanes() {
+  for (const [, pane] of _livePane) {
+    try {
+      pane.scrollCtrl.destroy();
+    } catch {}
+  }
+  _livePane.clear();
+}
 
 // escapeHtml removed — using shared import from pdfHelpers.ts
 
@@ -218,15 +247,7 @@ function getMarkdown() {
       };
 
       Zotero.debug("[ResearchCopilot] Initializing TexMath...");
-      md.use(tm, {
-        engine: katex,
-        delimiters: ["dollars", "brackets"],
-        katexOptions: {
-          macros: { "\\RR": "\\mathbb{R}" },
-          output: "htmlAndMathml", // Keep MathML so the copy button listener can extract the <annotation> source!
-          throwOnError: false
-        },
-      });
+      configureMarkdownMath(md, katex);
       Zotero.debug("[ResearchCopilot] MarkdownIt initialized success.");
     } catch (e) {
       Zotero.debug(`[ResearchCopilot] Failed to init Markdown: ${e} `);
@@ -257,7 +278,7 @@ function getMarkdownForNote() {
           }
         },
       });
-      // Deliberately omitted mdForNote.use(tm, ...) so that notes retain raw $$ LaTeX for native plain reading and Zotero plugin parsing.
+      configureMarkdownForNote(mdForNote);
     } catch (e) { }
   }
   return mdForNote;
@@ -300,6 +321,7 @@ export function registerReaderPane(addon: Addon): string {
         if (enabled && body && item) {
           renderChat(body, item, addon);
         } else if (body) {
+          body.removeAttribute("data-rc-mounted-key");
           body.innerHTML = "";
         }
       },
@@ -389,11 +411,16 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
       Zotero.debug(`[ResearchCopilot] Error getting settings: ${e}`);
     }
 
-    // Inject CSS
+    // Inject / update CSS when version changes
     try {
-      if (!doc.getElementById("gemini-chat-styles")) {
-        const style = createElement("style");
+      let style = doc.getElementById("gemini-chat-styles") as HTMLElement | null;
+      const isNewStyle = !style;
+      if (!style) {
+        style = createElement("style");
         style.id = "gemini-chat-styles";
+      }
+      if (isNewStyle || style.getAttribute("data-rc-ver") !== pkgVersion) {
+        style.setAttribute("data-rc-ver", pkgVersion);
         style.textContent = `
           :root {
             --gemini-bg-app: #f5f5f7; /* iOS-like background */
@@ -543,6 +570,8 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
           }
           
           /* Copy Math Button */
+          .katex-mathml { user-select: none; -webkit-user-select: none; -moz-user-select: none; }
+          .katex-display { overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: 2px 0; }
           .katex-display, .katex { position: relative; }
           .copy-math-btn {
             position: absolute;
@@ -569,6 +598,7 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
             flex: 1;
             overflow-y: auto;
             overflow-x: hidden;
+            overflow-anchor: none;
             padding: 16px;
             display: flex;
             flex-direction: column;
@@ -886,6 +916,48 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
           .gemini-chat-format-btn:hover {
             background: rgba(255,255,255,0.2);
           }
+
+          /* Bubble Context Menu */
+          .gemini-chat-context-menu {
+            position: fixed;
+            z-index: 10000;
+            background: #ffffff;
+            border: 1px solid var(--gemini-border-light);
+            border-radius: 10px;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.14);
+            padding: 4px 0;
+            min-width: 200px;
+          }
+          .gemini-chat-context-menu-item {
+            display: block;
+            width: 100%;
+            text-align: left;
+            padding: 8px 14px;
+            border: none;
+            background: transparent;
+            font-size: 12px;
+            color: var(--gemini-text-primary);
+            cursor: pointer;
+            font-family: inherit;
+          }
+          .gemini-chat-context-menu-item:hover:not(:disabled) {
+            background: #f5f5f7;
+          }
+          .gemini-chat-context-menu-item:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+          }
+          .gemini-chat-context-menu-item.danger {
+            color: #d93025;
+          }
+          .gemini-chat-context-menu-item.danger:hover:not(:disabled) {
+            background: #fff0f0;
+          }
+          .gemini-chat-context-menu-sep {
+            height: 1px;
+            background: #ebebeb;
+            margin: 4px 0;
+          }
           
           /* Context Chips */
           .gemini-chat-context-chips {
@@ -950,7 +1022,7 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
 
           @keyframes gemini-chat-fade-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
         `;
-        head.appendChild(style);
+        if (isNewStyle) head.appendChild(style);
       }
 
       // Inject Katex CSS if missing
@@ -964,6 +1036,20 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
     } catch (e) {
       Zotero.debug(`[ResearchCopilot] CSS Inject Error: ${e}`);
     }
+
+    // Skip destructive DOM teardown when Zotero's ItemPaneManager fires spurious re-renders
+    // (e.g. note auto-save, PDF highlight changes, sync) on an already-mounted live chat body.
+    const mountedKey = `${pkgVersion}|${itemKey}|${currentSettings.provider || ""}|${currentSettings.model || ""}|${currentSettings.customPrompts || ""}`;
+    const existingLive = _livePane.get(itemKey);
+    if (
+      existingLive &&
+      existingLive.body === body &&
+      body.getAttribute("data-rc-mounted-key") === mountedKey &&
+      body.querySelector(".gemini-chat-wrapper")
+    ) {
+      return;
+    }
+    body.setAttribute("data-rc-mounted-key", mountedKey);
 
     body.innerHTML = "";
     body.style.overflow = "hidden";
@@ -1094,10 +1180,19 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
 
           loadBtn.onclick = () => {
             const noteContent = note.getNote();
-            const loadedMsgs = parseHistoryFromNote(noteContent);
+            const { messages: loadedMsgs, wasHealed } = parseHistoryFromNoteWithHeal(noteContent);
             if (loadedMsgs.length > 0) {
+              addon.setNoteID(itemKey, note.id);
+              delete addon.data.compactionCache[itemKey];
               loadedMsgs.forEach(m => addon.pushMessage(itemKey, m));
-              // Force re-render
+              if (wasHealed) {
+                saveFullSessionToNote(item, addon.getSession(itemKey), note.id).catch(
+                  e => Zotero.debug(`[ResearchCopilot] Auto-heal note save failed: ${e}`),
+                );
+              }
+              // Force re-render at bottom for freshly loaded session
+              _sidebarScrollStates.set(itemKey, { isPinnedToBottom: true, savedScrollTop: 0 });
+              body.removeAttribute("data-rc-mounted-key");
               renderChat(body, item, addon);
             }
           };
@@ -1116,6 +1211,22 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
     const messageList = createElement("div");
     messageList.setAttribute("class", "gemini-chat-messages");
     initMathCopyListener(messageList);
+
+    _livePane.get(itemKey)?.scrollCtrl.destroy();
+    const hadScrollState = _sidebarScrollStates.has(itemKey);
+    let scrollState = _sidebarScrollStates.get(itemKey);
+    if (!scrollState) {
+      scrollState = { isPinnedToBottom: true, savedScrollTop: 0 };
+      _sidebarScrollStates.set(itemKey, scrollState);
+    }
+    const scrollCtrl = createSmartScrollController(messageList, scrollState);
+    wrapper.addEventListener(
+      "wheel",
+      (ev: WheelEvent) => {
+        if (ev.deltaY < 0) scrollCtrl.unpin();
+      },
+      { capture: true, passive: true },
+    );
 
     // --- Interaction Logic (Selection & Formatting) ---
     let selectionToolbar: HTMLElement | null = null;
@@ -1156,9 +1267,9 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
         }
 
         if (current) {
-          // Identify the message index by finding the bubble in the list
+          const attrIdx = parseInt(current.getAttribute("data-msg-index") || "-1", 10);
           const bubbles = Array.from(messageList.getElementsByClassName("gemini-chat-bubble"));
-          const index = bubbles.indexOf(current);
+          const index = attrIdx >= 0 ? attrIdx : bubbles.indexOf(current);
           if (index !== -1 && messages[index]) {
             // Find content node (the generic div wrapping the markdown)
             let contentNode = span.parentElement;
@@ -1167,8 +1278,8 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
             }
 
             if (contentNode) {
-              // Update the message text with the new HTML
-              messages[index].text = contentNode.innerHTML;
+              // Keep `messages[index].text` as clean Markdown so model history & exports never get polluted with KaTeX HTML
+              messages[index].formattedHtml = contentNode.innerHTML;
 
               // Auto-save changes
               const currentNoteID = addon.getNoteID(itemKey);
@@ -1334,95 +1445,104 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
       doc.addEventListener("mouseup", onMouseUp);
     });
 
-    const renderMessages = (forceScroll = false) => {
-      const prevScrollTop = messageList.scrollTop;
-      messageList.innerHTML = "";
-      messages.forEach((m, index) => {
-        // Don't render the empty model placeholder — the loading dots handle that state
-        if (m.role === "model" && !m.text.trim()) return;
+    const buildSidebarBubble = (m: ChatMessage, index: number): HTMLElement | null => {
+      // Don't render the empty model placeholder — the loading dots handle that state
+      if (m.role === "model" && !m.text.trim()) return null;
 
-        const bubble = createElement("div");
-        bubble.setAttribute("class", `gemini-chat-bubble ${m.role}`);
+      const bubble = createElement("div");
+      bubble.setAttribute("class", `gemini-chat-bubble ${m.role}`);
+      bubble.setAttribute("data-msg-index", String(index));
 
-        if (m.role === "user") {
-          const saveBtn = createElement("button");
-          saveBtn.textContent = "+";
-          saveBtn.title = "Save this request to note";
-          saveBtn.setAttribute("class", "gemini-chat-save-btn");
+      if (m.role === "user") {
+        const saveBtn = createElement("button");
+        saveBtn.textContent = "+";
+        saveBtn.title = "Save this request to note";
+        saveBtn.setAttribute("class", "gemini-chat-save-btn");
 
-          saveBtn.onclick = async (e) => {
-            e.stopPropagation();
-            const nextMsg = messages[index + 1];
-            const answer = nextMsg?.role === "model" ? nextMsg.text : "";
-            saveBtn.textContent = "...";
-            await saveToNote(item, m.text, answer);
-            saveBtn.textContent = "✔";
-            setTimeout(() => (saveBtn.textContent = "+"), 2000);
-          };
-          bubble.appendChild(saveBtn);
-        }
+        saveBtn.onclick = async (e) => {
+          e.stopPropagation();
+          const nextMsg = messages[index + 1];
+          const answer = nextMsg?.role === "model" ? nextMsg.text : "";
+          saveBtn.textContent = "...";
+          await saveToNote(item, m.text, answer);
+          saveBtn.textContent = "✔";
+          setTimeout(() => (saveBtn.textContent = "+"), 2000);
+        };
+        bubble.appendChild(saveBtn);
+      }
 
-        try {
-          const content = createElement("div");
-          // Initialize md if needed
+      try {
+        const content = createElement("div");
+        content.className = "rc-bubble-body";
+        if (m.formattedHtml) {
+          setSafeInnerHTML(content, m.formattedHtml, doc.defaultView);
+        } else {
           const mdInstance = getMarkdown();
           const normalized = normalizeMarkdownForExport(normalizeMermaidBlock(m.text));
-          content.innerHTML = mdInstance.render(normalized);
-          void renderMermaidInElement(content);
-          bubble.appendChild(content);
-        } catch (e) {
-          bubble.textContent = m.text;
+          setSafeInnerHTML(content, mdInstance.render(normalized), doc.defaultView);
+        }
+        void renderMermaidInElement(content);
+        bubble.appendChild(content);
+      } catch (e) {
+        bubble.textContent = cleanToolLeakage(unwrapKatexHtml(m.text));
+      }
+
+      if ((m.meta && m.meta.duration) || m.usage) {
+        const meta = createElement("div");
+        meta.setAttribute("class", "gemini-chat-meta");
+
+        let metaText = "";
+
+        // Always show duration if available
+        if (m.meta && m.meta.duration) {
+          metaText += `${(m.meta.duration / 1000).toFixed(1)}s`;
         }
 
-        if ((m.meta && m.meta.duration) || m.usage) {
-          const meta = createElement("div");
-          meta.setAttribute("class", "gemini-chat-meta");
-
-          let metaText = "";
-
-          // Always show duration if available
-          if (m.meta && m.meta.duration) {
-            metaText += `${(m.meta.duration / 1000).toFixed(1)}s`;
+        // Show token usage when data is valid
+        if (m.usage) {
+          if (m.usage.promptTokens !== undefined && m.usage.completionTokens !== undefined) {
+            if (metaText) metaText += " | ";
+            metaText += `${m.usage.promptTokens} / ${m.usage.completionTokens} tks`;
+            const tooltip = `Total: ${m.usage.totalTokens}\nPrompt: ${m.usage.promptTokens}\nOutput: ${m.usage.completionTokens}`;
+            meta.setAttribute("title", tooltip);
+            meta.style.cursor = "help";
           }
-
-          // Show token usage when data is valid
-          if (m.usage) {
-            // Check if usage data is valid (not undefined)
-            if (m.usage.promptTokens !== undefined && m.usage.completionTokens !== undefined) {
-              if (metaText) metaText += " | ";
-              metaText += `${m.usage.promptTokens} / ${m.usage.completionTokens} tks`;
-              const tooltip = `Total: ${m.usage.totalTokens}\nPrompt: ${m.usage.promptTokens}\nOutput: ${m.usage.completionTokens}`;
-              meta.setAttribute("title", tooltip);
-              meta.style.cursor = "help";
-            }
-          }
-
-          meta.textContent = metaText;
-          bubble.appendChild(meta);
         }
 
-        if (m.role === "model" && m.text.trim()) {
-          const copyFooter = createElement("div");
-          copyFooter.className = "gemini-chat-copy-md-footer";
-          const copyBtn = createElement("button") as HTMLButtonElement;
-          copyBtn.type = "button";
-          copyBtn.className = "gemini-chat-copy-md-btn";
-          copyBtn.textContent = "Copy Markdown";
-          copyBtn.title = "Copy this reply as Markdown (for other editors)";
-          copyBtn.onclick = async (e) => {
-            e.stopPropagation();
-            try {
-              await copyMarkdownToClipboard(m.text);
-              const orig = copyBtn.textContent;
-              copyBtn.textContent = "Copied";
-              setTimeout(() => { copyBtn.textContent = orig || "Copy Markdown"; }, 1500);
-            } catch (_) {}
-          };
-          copyFooter.appendChild(copyBtn);
-          bubble.appendChild(copyFooter);
-        }
+        meta.textContent = metaText;
+        bubble.appendChild(meta);
+      }
 
-        messageList.appendChild(bubble);
+      if (m.role === "model" && m.text.trim() && m.text !== EMPTY_CLEANED_MODEL_PLACEHOLDER) {
+        const copyFooter = createElement("div");
+        copyFooter.className = "gemini-chat-copy-md-footer";
+        const copyBtn = createElement("button") as HTMLButtonElement;
+        copyBtn.type = "button";
+        copyBtn.className = "gemini-chat-copy-md-btn";
+        copyBtn.textContent = "Copy Markdown";
+        copyBtn.title = "Copy this reply as Markdown (for other editors)";
+        copyBtn.onclick = async (e) => {
+          e.stopPropagation();
+          try {
+            await copyMarkdownToClipboard(m.text);
+            const orig = copyBtn.textContent;
+            copyBtn.textContent = "Copied";
+            setTimeout(() => { copyBtn.textContent = orig || "Copy Markdown"; }, 1500);
+          } catch (_) {}
+        };
+        copyFooter.appendChild(copyBtn);
+        bubble.appendChild(copyFooter);
+      }
+
+      return bubble;
+    };
+
+    const renderMessages = (forceScroll = false) => {
+      const prevScrollTop = messageList.clientHeight > 0 ? messageList.scrollTop : scrollState.savedScrollTop;
+      messageList.innerHTML = "";
+      messages.forEach((m, index) => {
+        const bubble = buildSidebarBubble(m, index);
+        if (bubble) messageList.appendChild(bubble);
       });
 
       // Show loading dots only while waiting for the first token
@@ -1439,17 +1559,264 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
         messageList.appendChild(loadingBubble);
       }
 
-      const maxScroll = Math.max(0, messageList.scrollHeight - messageList.clientHeight);
-      if (forceScroll) {
-        messageList.scrollTop = messageList.scrollHeight;
-      } else {
-        messageList.scrollTop = Math.max(0, Math.min(maxScroll, prevScrollTop));
+      scrollCtrl.syncAfterRender(prevScrollTop, forceScroll);
+    };
+
+    /**
+     * Incrementally updates ONLY the active streaming model bubble in place, preserving all
+     * earlier historical message DOM nodes (text selection, hover state, scroll position).
+     */
+    const updateStreamingBubble = () => {
+      const lastIdx = messages.length - 1;
+      if (lastIdx < 0) return;
+      const m = messages[lastIdx];
+      if (!m || m.role !== "model") {
+        renderMessages(false);
+        return;
+      }
+      if (!m.text.trim()) return;
+
+      scrollCtrl.mutatePreservingScroll(() => {
+        const loadingEl = messageList.querySelector(".gemini-chat-bubble.model.loading");
+        if (loadingEl) loadingEl.remove();
+
+        let bubble = messageList.querySelector(`.gemini-chat-bubble.model[data-msg-index="${lastIdx}"]`) as HTMLElement | null;
+        let content: HTMLElement | null = null;
+        if (!bubble) {
+          bubble = createElement("div");
+          bubble.setAttribute("class", "gemini-chat-bubble model");
+          bubble.setAttribute("data-msg-index", String(lastIdx));
+          content = createElement("div");
+          content.className = "rc-bubble-body";
+          bubble.appendChild(content);
+          messageList.appendChild(bubble);
+        } else {
+          content = (bubble.querySelector(".rc-bubble-body") as HTMLElement | null) || (bubble.firstElementChild as HTMLElement | null);
+          if (!content) {
+            content = createElement("div");
+            content.className = "rc-bubble-body";
+            bubble.appendChild(content);
+          }
+        }
+
+        try {
+          const mdInstance = getMarkdown();
+          const normalized = normalizeMarkdownForExport(normalizeMermaidBlock(m.text));
+          setSafeInnerHTML(content, mdInstance.render(normalized), doc.defaultView);
+        } catch {
+          content.textContent = cleanToolLeakage(unwrapKatexHtml(m.text));
+        }
+      });
+    };
+
+    /**
+     * Finalizes the streaming turn (adds duration/token meta, Copy Markdown footer, Mermaid diagrams,
+     * or trailing abort/error system bubble) without destroying earlier historical bubbles or yanking scroll.
+     */
+    const finalizeStreamingTurn = (fromIdx: number) => {
+      if (fromIdx > 0 && !messageList.querySelector(`[data-msg-index="${fromIdx - 1}"]`)) {
+        renderMessages(false);
+        return;
+      }
+      scrollCtrl.mutatePreservingScroll(() => {
+        const loadingEl = messageList.querySelector(".gemini-chat-bubble.model.loading");
+        if (loadingEl) loadingEl.remove();
+
+        const existingBubbles = Array.from(messageList.querySelectorAll("[data-msg-index]")) as HTMLElement[];
+        for (const el of existingBubbles) {
+          const idx = parseInt(el.getAttribute("data-msg-index") || "-1", 10);
+          if (idx >= fromIdx) el.remove();
+        }
+
+        for (let i = Math.max(0, fromIdx); i < messages.length; i++) {
+          const built = buildSidebarBubble(messages[i], i);
+          if (built) messageList.appendChild(built);
+        }
+      });
+    };
+
+    renderMessages(!hadScrollState);
+
+    let readerStreamAbort: AbortController | null = null;
+    let bubbleContextMenuEl: HTMLElement | null = null;
+    let bubbleContextMenuCleanup: (() => void) | null = null;
+
+    const closeBubbleContextMenu = () => {
+      bubbleContextMenuCleanup?.();
+      bubbleContextMenuCleanup = null;
+      if (bubbleContextMenuEl) {
+        bubbleContextMenuEl.remove();
+        bubbleContextMenuEl = null;
       }
     };
 
-    renderMessages(true);
+    const copyPlainTextInSidebar = (txt: string) => {
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(txt);
+          return;
+        }
+      } catch { /* ignore */ }
+      try {
+        if (typeof Components !== "undefined") {
+          const cb = Components.classes["@mozilla.org/widget/clipboardhelper;1"].getService(Components.interfaces.nsIClipboardHelper);
+          cb.copyString(txt);
+        }
+      } catch { /* ignore */ }
+    };
 
-    let readerStreamAbort: AbortController | null = null;
+    const extractPlainQuestionText = (raw: string): string => {
+      if (!raw) return "";
+      if (/^\s*<(?:p|div|blockquote|ul|ol|span)\b/i.test(raw)) {
+        const stripped = raw
+          .replace(/<br\s*\/?>/gi, "\n")
+          .replace(/<\/p>\s*<p[^>]*>/gi, "\n\n")
+          .replace(/<[^>]+>/g, "");
+        return decodeBasicHtmlEntities(stripped).trim();
+      }
+      return raw;
+    };
+
+    const resolveSidebarTurnRange = (targetIdx: number): { startIdx: number; endIdx: number; userQuestion: string } => {
+      if (targetIdx < 0 || targetIdx >= messages.length) {
+        return { startIdx: -1, endIdx: -1, userQuestion: "" };
+      }
+      let startIdx = targetIdx;
+      while (startIdx > 0 && messages[startIdx].role !== "user") {
+        startIdx--;
+      }
+      if (messages[startIdx].role !== "user") {
+        return { startIdx: targetIdx, endIdx: targetIdx, userQuestion: "" };
+      }
+      let endIdx = startIdx;
+      while (endIdx + 1 < messages.length && messages[endIdx + 1].role !== "user") {
+        endIdx++;
+      }
+      return {
+        startIdx,
+        endIdx,
+        userQuestion: extractPlainQuestionText(messages[startIdx].text),
+      };
+    };
+
+    const deleteSidebarTurnRange = (startIdx: number, endIdx: number) => {
+      if (startIdx < 0 || endIdx < startIdx || startIdx >= messages.length) return;
+      messages.splice(startIdx, endIdx - startIdx + 1);
+      delete addon.data.compactionCache[itemKey];
+      renderMessages(false);
+      const currentNoteID = addon.getNoteID(itemKey);
+      saveFullSessionToNote(item, messages, currentNoteID).then(id => {
+        if (id) addon.setNoteID(itemKey, id);
+      }).catch(e => Zotero.debug(`[ResearchCopilot] Save after turn delete failed: ${e}`));
+    };
+
+    messageList.addEventListener("contextmenu", (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      const bubble = target?.closest?.(".gemini-chat-bubble[data-msg-index]") as HTMLElement | null;
+      if (!bubble) return;
+      const msgIdx = parseInt(bubble.getAttribute("data-msg-index") || "-1", 10);
+      if (msgIdx < 0 || !messages[msgIdx]) return;
+
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeBubbleContextMenu();
+      removeToolbar();
+
+      const { startIdx, endIdx, userQuestion } = resolveSidebarTurnRange(msgIdx);
+      if (startIdx < 0) return;
+
+      const isStreamingThisTurn = addon.isBusy(itemKey) && endIdx >= messages.length - 1;
+      const selText = doc.getSelection()?.toString() || "";
+      const clickedMsg = messages[msgIdx];
+      const hasModelMd = clickedMsg.role === "model" && Boolean(clickedMsg.text.trim()) && clickedMsg.text !== EMPTY_CLEANED_MODEL_PLACEHOLDER;
+
+      const menu = createElement("div");
+      menu.className = "gemini-chat-context-menu";
+      bubbleContextMenuEl = menu;
+
+      let hasCopyItems = false;
+      const addAction = (label: string, onClick: () => void, opts?: { danger?: boolean; disabled?: boolean }) => {
+        const btn = createElement("button") as HTMLButtonElement;
+        btn.type = "button";
+        btn.className = `gemini-chat-context-menu-item${opts?.danger ? " danger" : ""}`;
+        btn.textContent = label;
+        if (opts?.disabled) btn.disabled = true;
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          if (btn.disabled) return;
+          closeBubbleContextMenu();
+          onClick();
+        };
+        menu.appendChild(btn);
+      };
+
+      if (selText.trim()) {
+        hasCopyItems = true;
+        addAction("📋 复制选中文本", () => copyPlainTextInSidebar(selText));
+      }
+
+      if (hasModelMd) {
+        hasCopyItems = true;
+        addAction("📄 复制本条 Markdown", () => {
+          void copyMarkdownToClipboard(clickedMsg.text).catch(() => {});
+        });
+      }
+
+      if (hasCopyItems) {
+        const sep = createElement("div");
+        sep.className = "gemini-chat-context-menu-sep";
+        menu.appendChild(sep);
+      }
+
+      if (userQuestion.trim()) {
+        addAction(
+          isStreamingThisTurn ? "✏️ 撤回本轮并编辑重问 (请先 Stop)" : "✏️ 撤回本轮并编辑重问",
+          () => {
+            deleteSidebarTurnRange(startIdx, endIdx);
+            input.value = userQuestion;
+            input.style.height = "auto";
+            input.style.height = input.scrollHeight + "px";
+            input.focus();
+            input.selectionStart = input.selectionEnd = input.value.length;
+          },
+          { disabled: isStreamingThisTurn },
+        );
+      }
+
+      addAction(
+        isStreamingThisTurn ? "🗑️ 删除本轮对话 (请先 Stop)" : "🗑️ 删除本轮对话",
+        () => deleteSidebarTurnRange(startIdx, endIdx),
+        { danger: true, disabled: isStreamingThisTurn },
+      );
+
+      body.appendChild(menu);
+      const vw = doc.defaultView?.innerWidth || 400;
+      const vh = doc.defaultView?.innerHeight || 600;
+      const rect = menu.getBoundingClientRect();
+      const menuW = rect.width || 210;
+      const menuH = rect.height || 110;
+      menu.style.left = `${Math.max(8, Math.min(ev.clientX, vw - menuW - 8))}px`;
+      menu.style.top = `${Math.max(8, Math.min(ev.clientY, vh - menuH - 8))}px`;
+
+      const onDocClick = (e: MouseEvent) => {
+        if (bubbleContextMenuEl && !bubbleContextMenuEl.contains(e.target as Node)) {
+          closeBubbleContextMenu();
+        }
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") closeBubbleContextMenu();
+      };
+      const onScroll = () => closeBubbleContextMenu();
+
+      setTimeout(() => doc.addEventListener("click", onDocClick, true), 0);
+      doc.addEventListener("keydown", onKey, true);
+      messageList.addEventListener("scroll", onScroll, { passive: true });
+      bubbleContextMenuCleanup = () => {
+        doc.removeEventListener("click", onDocClick, true);
+        doc.removeEventListener("keydown", onKey, true);
+        messageList.removeEventListener("scroll", onScroll);
+      };
+    });
 
     const setBusy = (busy: boolean) => {
       addon.setBusy(itemKey, busy);
@@ -1471,7 +1838,14 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
     // Initial sync
     setBusy(addon.isBusy(itemKey));
 
-    _livePane.set(itemKey, { renderMessages, setBusy });
+    _livePane.set(itemKey, {
+      body,
+      renderMessages,
+      updateStreamingBubble,
+      finalizeStreamingTurn,
+      setBusy,
+      scrollCtrl,
+    });
 
     const renderChips = () => {
       contextChips.innerHTML = "";
@@ -1636,7 +2010,7 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
         input.value = "";
         input.style.height = "auto";
       }
-      renderMessages();
+      (_livePane.get(itemKey)?.renderMessages ?? renderMessages)(true);
 
       const settings = getSettings();
       if (!settings.apiKey) {
@@ -1645,7 +2019,7 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
           text: `Missing API key. Set it in Preferences → ${config.uiName}.`,
           at: Date.now(),
         });
-        renderMessages();
+        (_livePane.get(itemKey)?.renderMessages ?? renderMessages)(true);
         return;
       }
 
@@ -1659,7 +2033,8 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
         at: startTime,
         meta: { duration: 0 }
       });
-      renderMessages();
+      const modelMsgIndex = addon.getSession(itemKey).length - 1;
+      (_livePane.get(itemKey)?.renderMessages ?? renderMessages)(true);
 
       try {
         const history = addon.getSession(itemKey);
@@ -1696,10 +2071,7 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
         const toolBlock = buildSidebarToolContextPrompt(paperTitles);
 
         const head = history.slice(0, -1).filter((m) => m.role === "system");
-        const dialogRaw: DialogMessage[] = history
-          .slice(0, -1)
-          .filter((m) => m.role === "user" || m.role === "model")
-          .map((m) => ({ role: m.role as "user" | "model", text: m.text }));
+        const dialogRaw: DialogMessage[] = buildCleanDialogHistoryForApi(history.slice(0, -1), true);
 
         const extraPromptTokens =
           estimateTokens(toolBlock) +
@@ -1781,23 +2153,24 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
         const sessions = addon.getSession(itemKey);
         const modelMsg = sessions[sessions.length - 1];
 
-        let accumulatedText = "";
+        let rawAccumulatedText = "";
         let lastSidebarRender = 0;
         const SIDEBAR_RENDER_MS = 120;
 
         for await (const chunk of callAIStream(settings, contents, { signal: readerStreamAbort?.signal })) {
           if (typeof chunk === "string") {
-            accumulatedText += chunk;
-            modelMsg.text = accumulatedText;
+            rawAccumulatedText += chunk;
+            modelMsg.text = cleanToolLeakage(rawAccumulatedText, false);
           } else if (typeof chunk === "object" && chunk.usage) {
             modelMsg.usage = chunk.usage;
           }
           const now = Date.now();
           if (now - lastSidebarRender >= SIDEBAR_RENDER_MS) {
             lastSidebarRender = now;
-            (_livePane.get(itemKey)?.renderMessages ?? renderMessages)(true);
+            (_livePane.get(itemKey)?.updateStreamingBubble ?? updateStreamingBubble)();
           }
         }
+        modelMsg.text = cleanToolLeakage(rawAccumulatedText, true);
 
         const duration = Date.now() - startTime;
         if (modelMsg.meta) {
@@ -1828,7 +2201,7 @@ function renderChat(body: HTMLElement, item: Zotero.Item, addon: Addon) {
       } finally {
         const live = _livePane.get(itemKey);
         (live?.setBusy ?? setBusy)(false);
-        (live?.renderMessages ?? renderMessages)(true);
+        (live?.finalizeStreamingTurn ?? finalizeStreamingTurn)(modelMsgIndex);
 
         // Auto-save chat history
         try {
@@ -1912,9 +2285,7 @@ async function saveFullSessionToNote(item: Zotero.Item, messages: ChatMessage[],
       timestampHtml = `<p class="gemini-chat-timestamp" style="color:#888; font-size:0.8em; margin-bottom:0;">[${timeStr}]</p>`;
     }
 
-    html += `${timestampHtml}<p><strong>${role}:</strong></p>
-    ${content}
-    <hr/>`;
+    html += `${timestampHtml}<p><strong>${role}:</strong></p>\n${content}\n<hr/>`;
   });
 
   note.setNote(html);
@@ -1965,51 +2336,50 @@ async function getHistoryNote(item: Zotero.Item): Promise<Zotero.Item | null> {
   return null;
 }
 
-function parseHistoryFromNote(html: string): ChatMessage[] {
+function parseHistoryFromNoteWithHeal(html: string): { messages: ChatMessage[]; wasHealed: boolean } {
   const messages: ChatMessage[] = [];
-  // Simple parsing based on known structure
-  // <h2>Chat History</h2>
-  // <p class="gemini-chat-timestamp">...</p>
-  // <p><strong>User:</strong></p> ... <hr/>
-  // <p><strong>Gemini:</strong></p> ... <hr/>
-
+  let wasHealed = false;
   const chunks = html.split("<hr/>");
   chunks.forEach(chunk => {
-    // Determine role
     let role: "user" | "model" | "system" | null = null;
-    let text = "";
+    let rawText = "";
 
-    // Remove HTML comments (like <!-- RAW_MD: ... -->) which might get parsed as code blocks
     let cleanChunk = chunk.replace(/<!--[\s\S]*?-->/g, "");
-    // Remove timestamp from chunk for parsing text
-    // The timestamp is usually before the User label
     cleanChunk = cleanChunk.replace(/<p class="gemini-chat-timestamp".*?<\/p>/g, "");
 
     if (cleanChunk.includes("<strong>User:</strong>")) {
       role = "user";
-      text = cleanChunk.replace(/<p><strong>User:<\/strong><\/p>/, "").trim();
+      rawText = cleanChunk.replace(/<p><strong>User:<\/strong><\/p>/, "").trim();
     } else if (cleanChunk.includes("<strong>Gemini:</strong>")) {
       role = "model";
-      text = cleanChunk.replace(/<p><strong>Gemini:<\/strong><\/p>/, "").trim();
+      rawText = cleanChunk.replace(/<p><strong>Gemini:<\/strong><\/p>/, "").trim();
     } else if (cleanChunk.includes("<strong>System:</strong>")) {
       role = "system";
-      text = cleanChunk.replace(/<p><strong>System:<\/strong><\/p>/, "").trim();
+      rawText = cleanChunk.replace(/<p><strong>System:<\/strong><\/p>/, "").trim();
     }
 
-    if (role && text) {
-      // Clean up common wrapper if present (though split might leave some)
-      // The text is HTML. We can just use it as is for now since the view expects HTML-ish
-      // or markdown.
-      // The current view renders markdown. If we pass HTML, markdown-it preserves it.
+    if (role && rawText) {
+      let cleaned =
+        rawText === EMPTY_CLEANED_MODEL_PLACEHOLDER
+          ? EMPTY_CLEANED_MODEL_PLACEHOLDER
+          : sanitizeMessageForModelHistory(rawText);
+      // Also check if Zotero wrapped an empty DSML reply inside `<p></p>`
+      const plainCheck = cleaned.replace(/<[^>]+>/g, "").trim();
+      if (role === "model" && !plainCheck) {
+        cleaned = EMPTY_CLEANED_MODEL_PLACEHOLDER;
+        wasHealed = true;
+      } else if (cleaned !== rawText) {
+        wasHealed = true;
+      }
       messages.push({
         role,
-        text,
-        at: Date.now() // Timestamps are stripped from view, so we just use current for the object
+        text: cleaned,
+        at: Date.now()
       });
     }
   });
 
-  return messages;
+  return { messages, wasHealed };
 }
 
 export async function getPdfContextPart(item: Zotero.Item): Promise<{ mimeType: string; data: string } | null> {
@@ -2187,7 +2557,9 @@ async function buildReaderSidebarRagContextPartsForPdfs(
 
   const totalChunks = indices.reduce((s, idx) => s + idx.chunks.length, 0);
   const searchQuery = await rewriteSidebarQueryForSearch(q);
-  const results = searchChunksBalanced(searchQuery, indices, maxPerPaper, totalCap);
+  // When only 1-2 PDFs are attached in the reader sidebar, allow more chunks per paper up to totalCap (capped at 15)
+  const effectiveMaxPerPaper = Math.max(maxPerPaper, Math.min(15, Math.floor(totalCap / Math.max(1, indices.length))));
+  const results = searchChunksBalanced(searchQuery, indices, effectiveMaxPerPaper, totalCap);
 
   if (results.length === 0) {
     Zotero.debug(`[ResearchCopilot] Sidebar RAG: 0 hits over ${totalChunks} chunks — full PDF fallback (subset)`);

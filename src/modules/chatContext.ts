@@ -8,6 +8,7 @@ export interface PaperInfo {
 export interface ChatMsg {
   role: "user" | "model" | "system";
   text: string;
+  turnId?: string;
 }
 
 /** Mutable session shared by analysis iframe and reader sidebar (bound via bindChatContext). */

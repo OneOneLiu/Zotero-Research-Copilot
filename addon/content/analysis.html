@@ -92,6 +92,10 @@
       font-family: inherit;
     }
     .paper-context-menu-item:hover { background: #f5f5f7; }
+    .paper-context-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+    .paper-context-menu-item.danger { color: #d93025; }
+    .paper-context-menu-item.danger:hover:not(:disabled) { background: #fff0f0; }
+    .paper-context-menu-sep { height: 1px; background: #ebebeb; margin: 4px 0; }
     .sidebar-hint {
       padding: 10px 12px;
       font-size: 11px;
@@ -139,6 +143,7 @@
     .chat-messages {
       flex: 1;
       overflow-y: auto;
+      overflow-anchor: none;
       padding: 20px;
       display: flex;
       flex-direction: column;
@@ -237,6 +242,8 @@
     .msg strong { font-weight: 600; }
     
     /* --- Math Copy Button --- */
+    .katex-mathml { user-select: none; -webkit-user-select: none; -moz-user-select: none; }
+    .katex-display { overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: 2px 0; }
     .katex-display, .katex { position: relative; }
     .copy-math-btn {
       position: absolute;
@@ -461,6 +468,6 @@
       <div class="input-hint">Enter to send · While replying: Enter queues the next message (shown above) · Stop cancels the current reply · Shift+Enter for new line</div>
     </div>
   </div>
-  <script src="chrome://ResearchCopilot/content/scripts/analysis.js"></script>
+  <script src="chrome://ResearchCopilot/content/scripts/analysis.js?v=__buildVersion__"></script>
 </body>
 </html>
